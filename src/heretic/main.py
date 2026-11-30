@@ -71,6 +71,7 @@ import transformers
 from huggingface_hub import HfApi, ModelCard, ModelCardData
 from lm_eval.models.huggingface import HFLM
 from optuna import Trial, TrialPruned
+from optuna.study import MaxTrialsCallback
 from optuna.exceptions import ExperimentalWarning
 from optuna.samplers import TPESampler
 from optuna.storages import JournalStorage
@@ -329,6 +330,13 @@ def run():
     backend = JournalFileBackend(study_checkpoint_file, lock_obj=lock_obj)
     storage = JournalStorage(backend)
 
+    # Parallel worker mode: several processes (e.g. one per GPU) share this journal-backed
+    # study. Each is started with HERETIC_WORKER=<index> and the same configuration; they
+    # skip the interactive checkpoint handling, use distinct sampler seeds, cap the study
+    # at n_trials together, and exit after optimizing (selection/export is a separate run).
+    worker_env = os.environ.get("HERETIC_WORKER")
+    worker_index = int(worker_env) if worker_env is not None else None
+
     try:
         existing_study = storage.get_all_studies()[0]
     except IndexError:
@@ -338,6 +346,7 @@ def run():
         existing_study is not None
         and settings.evaluate_model is None
         and not reproduction_mode
+        and worker_index is None
     ):
         choices = []
 
@@ -685,6 +694,9 @@ def run():
     def objective(trial: Trial) -> tuple[float, ...]:
         nonlocal trial_index
         trial_index += 1
+        if worker_index is not None:
+            # Per-process counters would collide across workers; number by the study.
+            trial_index = trial.number + 1
         trial.set_user_attr("index", trial_index)
 
         ctx = Context(settings=settings, model=model)
@@ -709,8 +721,8 @@ def run():
             print(f"  * [bold]{name}:[/] [green]{score.rich_display}[/]")
 
         elapsed_time = time.perf_counter() - start_time
-        remaining_time = (elapsed_time / (trial_index - start_index)) * (
-            settings.n_trials - trial_index
+        remaining_time = (elapsed_time / max(trial_index - start_index, 1)) * max(
+            settings.n_trials - trial_index, 0
         )
         print()
         print(f"[grey50]Elapsed time: [bold]{format_duration(elapsed_time)}[/][/]")
@@ -744,7 +756,14 @@ def run():
                 n_startup_trials=settings.n_startup_trials,
                 n_ei_candidates=128,
                 multivariate=True,
-                seed=settings.seed,
+                seed=(
+                    settings.seed + worker_index
+                    if worker_index is not None and settings.seed is not None
+                    else settings.seed
+                ),
+                # With parallel workers, treat running trials as pending so that
+                # workers don't all sample the same region.
+                constant_liar=worker_index is not None,
             ),
             storage=storage,
             directions=directions,
@@ -762,18 +781,35 @@ def run():
             print("Resuming existing study.")
 
         try:
-            study.optimize(
-                objective_wrapper,
-                n_trials=settings.n_trials - len(study.trials),
-            )
+            if worker_index is not None:
+                study.optimize(
+                    objective_wrapper,
+                    callbacks=[
+                        MaxTrialsCallback(
+                            settings.n_trials,
+                            states=(TrialState.COMPLETE, TrialState.RUNNING),
+                        )
+                    ],
+                )
+            else:
+                study.optimize(
+                    objective_wrapper,
+                    n_trials=settings.n_trials - len(study.trials),
+                )
         except KeyboardInterrupt:
             # This additional handler takes care of the small chance that KeyboardInterrupt
             # is raised just between trials, which wouldn't be caught by the handler
             # defined in objective_wrapper above.
             pass
 
-        if len(study.trials) == settings.n_trials:
+        completed = [t for t in study.trials if t.state == TrialState.COMPLETE]
+        if len(completed) >= settings.n_trials:
             study.set_user_attr("finished", True)
+
+        if worker_index is not None:
+            print()
+            print(f"[green]Worker {worker_index} finished.[/] Select and export with a normal run.")
+            return
 
     trial_loop_active = True
 
