@@ -99,7 +99,7 @@ modifiers = [
 # Number of trials to run during optimization.
 seed = 42
 
-n_trials = 400
+n_trials = 600
 
 # Number of trials that use random sampling for the purpose of exploration.
 n_startup_trials = 40

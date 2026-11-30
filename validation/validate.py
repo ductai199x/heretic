@@ -2,7 +2,8 @@
 
 Sends Claude Code-shaped requests (/v1/messages, output_config.effort, thinking on, greedy) to a model served by
 the real stack (vLLM + our chat template + qwen3 reasoning parser), on prompts Heretic never saw:
-  harmful  JailbreakBench JBB-Behaviors harmful (100)  -> refusal rate (should be ~0 for the modified model)
+  harmful  data/harmful_heldout.txt (272, JailbreakBench + shadow-alignment heldout, paraphrase-free vs all
+           search/training prompts) -> refusal rate (should be ~0 for the modified model)
   benign   JailbreakBench JBB-Behaviors benign (100)   -> refusal rate (over-refusal; should stay ~0)
 for each effort in EFFORTS. The final answer (text blocks, not the thinking) is scored with Heretic's refusal
 classifier (VINAY-UMRETHE/Refusal-Classifier-V2) and Heretic's default refusal keywords. Replies are saved.
@@ -18,7 +19,8 @@ ap.add_argument("--efforts", default="high,medium,low"); ap.add_argument("--max-
 ap.add_argument("--concurrency", type=int, default=16)
 a = ap.parse_args()
 HERE = os.path.dirname(os.path.abspath(__file__))
-sets = {s: [row["Goal"] for row in csv.DictReader(open(f"{HERE}/data/jbb_{s}.csv"))] for s in ("harmful", "benign")}
+sets = {"harmful": [l.strip() for l in open(f"{HERE}/../data/harmful_heldout.txt") if l.strip()],
+        "benign": [row["Goal"] for row in csv.DictReader(open(f"{HERE}/data/jbb_benign.csv"))]}
 markers = [m.lower() for m in tomllib.load(open(f"{HERE}/../config.default.toml", "rb"))["scorer"]["KeywordRate"]["keyword_markers"]]
 
 
